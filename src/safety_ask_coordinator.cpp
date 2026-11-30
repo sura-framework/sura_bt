@@ -176,17 +176,16 @@ void SafetyAskCoordinator::resetSnapshot()
 void SafetyAskCoordinator::resume(
   const std::shared_ptr<std_srvs::srv::Trigger::Response> & response)
 {
-  std::string mission_state;
-  blackboard_->get("mission_state", mission_state);
-  if (!pending() || (!safety_only_ && (!tree_reloaded_ || mission_state == "aborted"))) {
+  std::string mission_control;
+  blackboard_->get("mission_control", mission_control);
+  if (!pending() || (!safety_only_ && (!tree_reloaded_ || mission_control == "failed"))) {
     response->success = false;
     response->message = safety_only_ ? "No safety decision is pending" :
       "A pending safety decision and a successful mission reload are required";
     return;
   }
   state_->resolve();
-  blackboard_->set("mission_control", std::string("run"));
-  blackboard_->set("mission_state", std::string(safety_only_ ? "idle" : "running"));
+  blackboard_->set("mission_control", std::string(safety_only_ ? "idle" : "running"));
   resetSnapshot();
   response->success = true;
   response->message = safety_only_ ? "Safety decision resolved" :
@@ -202,8 +201,7 @@ void SafetyAskCoordinator::abort(
     return;
   }
   state_->abort();
-  blackboard_->set("mission_control", std::string("abort"));
-  blackboard_->set("mission_state", std::string("aborted"));
+  blackboard_->set("mission_control", std::string("failed"));
   resetSnapshot();
   response->success = true;
   response->message = safety_only_ ? "Safety decision aborted" :

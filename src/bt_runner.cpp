@@ -20,8 +20,12 @@
 #include <vector>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
+#include "controller_manager_msgs/srv/list_controllers.hpp"
+#include "controller_manager_msgs/srv/switch_controller.hpp"
+#include "lifecycle_msgs/srv/get_state.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rcutils/logging.h"
 #include "std_srvs/srv/trigger.hpp"
@@ -37,9 +41,11 @@
 #include "tinyxml2.h"
 
 #include "sura_bt/fleet_tree.hpp"
+#include "sura_bt/safety_execution.hpp"
 #include "sura_bt/mission_failure_reasons.hpp"
 #include "sura_bt/safety_ask_coordinator.hpp"
 #include "sura_bt/register_nodes.hpp"
+#include "sura_msgs/srv/controller_interlock.hpp"
 #include "sura_safety/safety_blackboard.hpp"
 #include "sura_safety/diagnostics_monitor.hpp"
 #include "sura_safety/safety_ask_state.hpp"
@@ -172,7 +178,7 @@ static std::string missionFailureMessage(const nlohmann::json & failure)
 }
 
 static std::vector<std::string> loadSwitchableControllers(
-  const std::string & robot_namespace)
+  const std::string & robot_namespace, bool include_broadcasters = false)
 {
   const std::string description_package = robot_namespace + "_description";
   const std::string description_share =
@@ -244,7 +250,7 @@ static std::vector<std::string> loadSwitchableControllers(
     }
 
     const auto type = config["type"].as<std::string>();
-    if (isBroadcasterController(name, type))
+    if (!include_broadcasters && isBroadcasterController(name, type))
     {
       continue;
     }
@@ -760,6 +766,226 @@ static std::string joinRobotNamespaces(const std::vector<std::string> & robots)
   return joined;
 }
 
+static std::vector<std::string> startupDiagnostics(const std::string & safety_tree_file)
+{
+  tinyxml2::XMLDocument document;
+  if (document.LoadFile(safety_tree_file.c_str()) != tinyxml2::XML_SUCCESS) {
+    throw std::runtime_error("Could not read safety tree " + safety_tree_file);
+  }
+  std::set<std::string> names;
+  const std::function<void(const tinyxml2::XMLElement *)> visit =
+    [&](const tinyxml2::XMLElement * element) {
+      for (auto child = element; child; child = child->NextSiblingElement()) {
+        const char * diagnostic = child->Attribute("diagnostic");
+        if (diagnostic &&
+          (child->Attribute("expected_state", "STALE") ||
+          child->BoolAttribute("stale_is_error", false) ||
+          child->BoolAttribute("latch_until_reset", false)))
+        {
+          names.insert(diagnostic);
+        }
+        visit(child->FirstChildElement());
+      }
+    };
+  visit(document.RootElement());
+  return {names.begin(), names.end()};
+}
+
+static bool waitForRobotReadiness(
+  const rclcpp::Node::SharedPtr & node, const std::vector<std::string> & robots,
+  const std::vector<BtSelection> & selections)
+{
+  const auto earliest_start = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  RCLCPP_INFO(node->get_logger(), "Waiting at least 10 seconds before starting BT");
+  using DiagnosticArray = diagnostic_msgs::msg::DiagnosticArray;
+  using ListControllers = controller_manager_msgs::srv::ListControllers;
+  using SwitchController = controller_manager_msgs::srv::SwitchController;
+  using GetState = lifecycle_msgs::srv::GetState;
+  using ControllerInterlock = sura_msgs::srv::ControllerInterlock;
+
+  struct RobotServices
+  {
+    std::string name;
+    std::vector<std::string> expected_controllers;
+    std::vector<std::string> startup_diagnostics;
+    rclcpp::Client<ListControllers>::SharedPtr controllers;
+    rclcpp::Client<GetState>::SharedPtr arbitrator_state;
+    rclcpp::Client<SwitchController>::SharedPtr arbitrator_switch;
+    rclcpp::Client<ControllerInterlock>::SharedPtr interlock;
+  };
+
+  std::vector<RobotServices> services;
+  std::map<std::string, std::chrono::steady_clock::time_point> last_diagnostic;
+  std::map<std::string, std::chrono::steady_clock::time_point> last_ready_diagnostic;
+  std::map<std::string, std::chrono::steady_clock::time_point> controllers_ready_since;
+  for (std::size_t index = 0; index < robots.size(); ++index) {
+    const auto & robot = robots[index];
+    const auto prefix = "/" + robot;
+    const auto expected = loadSwitchableControllers(robot, true);
+    const auto diagnostics = selections[index].safety ?
+      startupDiagnostics(getSafetyTreeFile(robot, selections[index].safety_tree)) :
+      std::vector<std::string>{};
+    services.push_back({
+      robot,
+      expected,
+      diagnostics,
+      node->create_client<ListControllers>(
+        prefix + "/controller/controller_manager/list_controllers"),
+      node->create_client<GetState>(prefix + "/controller_arbitrator/get_state"),
+      node->create_client<SwitchController>(
+        prefix + "/controller/arbitrator/switch_controller"),
+      node->create_client<ControllerInterlock>(
+        prefix + "/controller/arbitrator/controller_interlock")});
+  }
+  auto diagnostics_sub = node->create_subscription<DiagnosticArray>(
+    "/diagnostics_agg", rclcpp::QoS(10),
+    [&last_diagnostic, &last_ready_diagnostic, &robots](
+      const DiagnosticArray::SharedPtr msg) {
+      for (const auto & status : msg->status) {
+        for (const auto & value : status.values) {
+          if (value.key != "source_name") {continue;}
+          for (const auto & robot : robots) {
+            if (value.value.rfind("/" + robot + "/", 0) == 0) {
+              last_diagnostic[robot] = std::chrono::steady_clock::now();
+              if (status.level != diagnostic_msgs::msg::DiagnosticStatus::STALE) {
+                last_ready_diagnostic[value.value] = std::chrono::steady_clock::now();
+              }
+            }
+          }
+        }
+      }
+    });
+
+  auto next_log = std::chrono::steady_clock::time_point{};
+  while (rclcpp::ok()) {
+    rclcpp::spin_some(node);
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<std::string> waiting_for;
+    for (const auto & robot : services) {
+      const auto diagnostic = last_diagnostic.find(robot.name);
+      if (diagnostic == last_diagnostic.end() ||
+        now - diagnostic->second > std::chrono::seconds(5))
+      {
+        waiting_for.push_back(robot.name + " diagnostics");
+        continue;
+      }
+      if (!robot.controllers->service_is_ready()) {
+        waiting_for.push_back(robot.name + " controller_manager");
+      }
+      if (!robot.arbitrator_state->service_is_ready() ||
+        !robot.arbitrator_switch->service_is_ready() ||
+        !robot.interlock->service_is_ready())
+      {
+        waiting_for.push_back(robot.name + " controller_arbitrator");
+      }
+    }
+    if (waiting_for.empty()) {
+      bool all_responsive = true;
+      for (const auto & robot : services) {
+        auto list_request = robot.controllers->async_send_request(
+          std::make_shared<ListControllers::Request>());
+        if (rclcpp::spin_until_future_complete(
+            node, list_request.future, std::chrono::seconds(1)) !=
+          rclcpp::FutureReturnCode::SUCCESS)
+        {
+          robot.controllers->remove_pending_request(list_request);
+          all_responsive = false;
+          break;
+        }
+        try {
+          const auto response = list_request.future.get();
+          if (!response) {
+            all_responsive = false;
+            break;
+          }
+          std::map<std::string, std::string> controller_states;
+          for (const auto & controller : response->controller) {
+            controller_states[controller.name] = controller.state;
+          }
+          for (const auto & expected : robot.expected_controllers) {
+            const auto state = controller_states.find(expected);
+            if (state == controller_states.end() ||
+              (expected.size() >= 12 &&
+              expected.compare(expected.size() - 12, 12, "_broadcaster") == 0 &&
+              state->second != "active") ||
+              (state != controller_states.end() && state->second != "active" &&
+              state->second != "inactive"))
+            {
+              waiting_for.push_back(robot.name + " controller " + expected);
+              all_responsive = false;
+            }
+          }
+          if (!all_responsive) {
+            controllers_ready_since.erase(robot.name);
+            break;
+          }
+          controllers_ready_since.try_emplace(robot.name, std::chrono::steady_clock::now());
+        } catch (const std::exception &) {
+          all_responsive = false;
+          break;
+        }
+        const auto ready_since = controllers_ready_since.at(robot.name);
+        std::vector<std::string> missing_diagnostics;
+        for (const auto & diagnostic : robot.startup_diagnostics) {
+          const auto sample = last_ready_diagnostic.find("/" + robot.name + "/" + diagnostic);
+          if (sample == last_ready_diagnostic.end() || sample->second < ready_since ||
+            std::chrono::steady_clock::now() - sample->second >= std::chrono::seconds(3))
+          {
+            missing_diagnostics.push_back(diagnostic);
+          }
+        }
+        if (!missing_diagnostics.empty()) {
+          if (std::chrono::steady_clock::now() - ready_since < std::chrono::seconds(10)) {
+            waiting_for.push_back(robot.name + " diagnostics: " +
+              joinRobotNamespaces(missing_diagnostics));
+            all_responsive = false;
+            break;
+          }
+          RCLCPP_WARN(node->get_logger(),
+            "No fresh diagnostics after 10 s for %s: %s; starting safety to handle the fault",
+            robot.name.c_str(), joinRobotNamespaces(missing_diagnostics).c_str());
+        }
+        auto state_request = robot.arbitrator_state->async_send_request(
+          std::make_shared<GetState::Request>());
+        if (rclcpp::spin_until_future_complete(
+            node, state_request.future, std::chrono::seconds(1)) !=
+          rclcpp::FutureReturnCode::SUCCESS)
+        {
+          robot.arbitrator_state->remove_pending_request(state_request);
+          all_responsive = false;
+          break;
+        }
+        try {
+          const auto state = state_request.future.get();
+          if (state && state->current_state.label == "active") {continue;}
+        } catch (const std::exception &) {
+          // A transient service error should keep the BT waiting for readiness.
+        }
+        all_responsive = false;
+        break;
+      }
+      if (all_responsive) {
+        if (std::chrono::steady_clock::now() >= earliest_start) {
+          RCLCPP_INFO(node->get_logger(), "Robot dependencies ready; starting BT");
+          return true;
+        }
+        waiting_for.push_back("minimum 10-second startup delay");
+      }
+      if (waiting_for.empty()) {
+        waiting_for.push_back("controller services to respond and arbitrator to become active");
+      }
+    }
+    if (now >= next_log) {
+      RCLCPP_INFO(
+        node->get_logger(), "Waiting to start BT: %s",
+        joinRobotNamespaces(waiting_for).c_str());
+      next_log = now + std::chrono::seconds(5);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  }
+  return false;
+}
+
 class MissionProgress
 {
 public:
@@ -845,12 +1071,12 @@ public:
     }
   }
 
-  void afterTick(bool safety_pending)
+  void afterTick()
   {
     std::string raw;
-    blackboard_->get("mission_state", raw);
-    const std::string state = safety_pending ? "paused" : raw;
-    if (state == "aborted")
+    blackboard_->get("mission_control", raw);
+    const std::string state = raw.empty() ? "idle" : raw;
+    if (state == "failed")
     {
       const auto critical = critical_safety_state_->first();
       if (critical)
@@ -858,8 +1084,8 @@ public:
         safety_ = {{"diagnostic", critical->first}, {"reason", critical->second}};
       }
     }
-    if (control_failed_ && raw == "running" && !safety_pending) {
-      blackboard_->set("mission_state", std::string("failed"));
+    if (control_failed_ && raw == "running") {
+      blackboard_->set("mission_control", std::string("failed"));
       control_failed_ = false;
       if (!failure_.is_null()) {
         if (!failure_.contains("reason") || failure_["reason"].get<std::string>().empty()) {
@@ -877,7 +1103,7 @@ public:
     }
     control_failed_ = false;
     if (state == "running" && previous_state_ != "running" &&
-      previous_state_ != "paused") {
+      previous_state_ != "pause" && previous_state_ != "ask") {
       if (events_.empty()) {
         event_ = {{"type", "mission_started"}};
         events_.push_back(event_);
@@ -886,19 +1112,20 @@ public:
       return;
     }
     if (state != previous_state_) {
-      if (state == "completed" || state == "aborted") {
+      if (state == "complete" || state == "failed") {
         event_ = {{"type", "mission_finished"}, {"result", state}};
         events_.push_back(event_);
         run_open_ = false;
-      } else if (state == "paused" || (state == "running" && previous_state_ == "paused")) {
-        event_ = {{"type", state == "paused" ? "mission_paused" : "mission_resumed"}};
+      } else if (state == "pause" || state == "ask" ||
+        (state == "running" && (previous_state_ == "pause" || previous_state_ == "ask"))) {
+        event_ = {{"type", state == "running" ? "mission_resumed" : "mission_paused"}};
         events_.push_back(event_);
       } else {
         event_ = nullptr;
       }
-      publish(state.empty() ? "idle" : state);
+      publish(state);
     } else if (dirty_) {
-      publish(state.empty() ? "idle" : state);
+      publish(state);
     }
   }
 
@@ -960,6 +1187,7 @@ int main(int argc, char ** argv)
     "mission_robot_profiles_file",
     "tools/mission_generator/generated/mission_robot_profiles.json");
   ros_node->declare_parameter<double>("available_axis_relative_threshold", 0.10);
+  ros_node->declare_parameter<bool>("wait_for_robot_ready", false);
   const auto configured_robots = ros_node->get_parameter("robot_namespace").as_string();
   const auto robots = configured_robots.empty() ?
     discoverRobotsFromDiagnostics(ros_node) :
@@ -986,6 +1214,12 @@ int main(int argc, char ** argv)
     ros_node->get_logger(),
     "robot_namespace='%s', robots='%s'",
     robot_namespace.c_str(), joinRobotNamespaces(robots).c_str());
+
+  if (ros_node->get_parameter("wait_for_robot_ready").as_bool() &&
+    !waitForRobotReadiness(ros_node, robots, bt_selections))
+  {
+    return 0;
+  }
 
   const auto profile_path = ros_node->get_parameter("mission_robot_profiles_file").as_string();
   const auto relative_axis_threshold = ros_node->get_parameter(
@@ -1067,10 +1301,27 @@ int main(int argc, char ** argv)
   auto mission_completed_actions = std::make_shared<std::unordered_set<std::string>>();
   auto mission_failure_reasons = std::make_shared<sura_bt::MissionFailureReasons>();
   auto critical_safety_state = std::make_shared<sura_safety::CriticalSafetyState>();
+  if (bt_selection.safety) {
+    const char * ros_home = std::getenv("ROS_HOME");
+    const char * home = std::getenv("HOME");
+    if ((!ros_home || !*ros_home) && (!home || !*home)) {
+      throw std::runtime_error("ROS_HOME or HOME is required to persist safety faults");
+    }
+    const auto state_directory = std::filesystem::path(
+      ros_home && *ros_home ? ros_home : (std::string(home) + "/.ros")) / "sura_safety";
+    std::vector<std::string> battery_sources;
+    for (const auto & robot : robots) {
+      battery_sources.push_back("/" + robot + "/Sensors/Battery");
+    }
+    critical_safety_state->configurePersistence(state_directory, battery_sources);
+    RCLCPP_INFO(
+      ros_node->get_logger(), "Battery fault state directory: %s", state_directory.c_str());
+  }
   blackboard->set("safety_ask_state", safety_ask_state);
   blackboard->set("mission_completed_actions", mission_completed_actions);
   blackboard->set("mission_failure_reasons", mission_failure_reasons);
   blackboard->set("critical_safety_state", critical_safety_state);
+  blackboard->set("mission_control", std::string("idle"));
   if (bt_selection.mission) {
     for (const auto & robot : robots) {
       const auto family = loadRobotProfile(robot).value("family", nlohmann::ordered_json(nullptr));
@@ -1112,8 +1363,9 @@ int main(int argc, char ** argv)
   if (multi_robot)
   {
     blackboard->set("robot_namespaces", joinRobotNamespaces(robots));
+    blackboard->set("fleet_safety_branch", true);
     blackboard->set("robot_namespace_" + robot_namespace, robot_namespace);
-    blackboard->set("mission_control_" + robot_namespace, std::string("run"));
+    blackboard->set("mission_control_" + robot_namespace, std::string("running"));
     blackboard->set(
       "diagnostics_monitor_" + robot_namespace,
       blackboard->get<std::shared_ptr<sura_safety::DiagnosticsMonitor>>("diagnostics_monitor"));
@@ -1123,7 +1375,7 @@ int main(int argc, char ** argv)
     {
       const auto & robot = robots[index];
       blackboard->set("robot_namespace_" + robot, robot);
-      blackboard->set("mission_control_" + robot, std::string("run"));
+      blackboard->set("mission_control_" + robot, std::string("running"));
       auto robot_blackboard = BT::Blackboard::create();
       sura_safety::configureSafetyBlackboard(ros_node, robot_blackboard, robot);
       blackboard->set(
@@ -1138,6 +1390,66 @@ int main(int argc, char ** argv)
         ros_node->get_logger(),
         "The current mission XML uses robot_namespace='%s' for its existing commands",
         robot_namespace.c_str());
+    }
+  }
+
+  std::vector<rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr> battery_reset_services;
+  if (bt_selection.safety) {
+    for (const auto & robot : robots) {
+      const auto monitor_key = multi_robot ?
+        "diagnostics_monitor_" + robot : "diagnostics_monitor";
+      const auto monitor = blackboard->get<std::shared_ptr<sura_safety::DiagnosticsMonitor>>(
+        monitor_key);
+      const auto source = monitor->resolveName("Sensors/Battery");
+      const auto service_name = "/" + robot + "/safety/reset_battery_fault";
+      battery_reset_services.push_back(ros_node->create_service<std_srvs::srv::Trigger>(
+        service_name,
+        [critical_safety_state, monitor, source, robot](
+          const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+          std::shared_ptr<std_srvs::srv::Trigger::Response> response)
+        {
+          if (!critical_safety_state->isLatched(source)) {
+            response->success = false;
+            response->message = "No battery fault is latched for " + robot;
+            return;
+          }
+          const auto status = monitor->getStatus("Sensors/Battery");
+          if (!status || status->level != diagnostic_msgs::msg::DiagnosticStatus::OK) {
+            response->success = false;
+            response->message = "Battery must report a fresh OK status before reset";
+            return;
+          }
+          response->success = critical_safety_state->reset(source);
+          response->message = response->success ?
+            "Battery fault reset for " + robot :
+            "Could not remove the persisted battery fault for " + robot;
+        }));
+      RCLCPP_INFO(ros_node->get_logger(), "Battery reset service: %s", service_name.c_str());
+    }
+  }
+
+  // Maintenance is driven independently of the selected response, including
+  // recovery of an interlock whose branch is not currently selected.
+  std::vector<BT::Tree> safety_interlocks;
+  std::vector<BT::Tree> safety_policies;
+  if (bt_selection.safety) {
+    BT::BehaviorTreeFactory maintenance_factory;
+    sura_safety::registerSafetyNodes(maintenance_factory);
+    sura_bt::registerNodes(maintenance_factory);
+    for (std::size_t i = 0; i < robots.size(); ++i) {
+      auto board = blackboard;
+      if (multi_robot) {
+        board = BT::Blackboard::create(blackboard);
+        board->enableAutoRemapping(true);
+        for (const auto & key : {"robot_namespace", "diagnostics_monitor",
+          "switchable_controllers", "mission_control"}) {
+          board->addSubtreeRemapping(key, std::string(key) + "_" + robots[i]);
+        }
+      }
+      safety_interlocks.push_back(maintenance_factory.createTreeFromText(
+        sura_bt::safetyMaintenanceXml(safety_tree_files[i], robots[i], true), board));
+      safety_policies.push_back(maintenance_factory.createTreeFromText(
+        sura_bt::safetyMaintenanceXml(safety_tree_files[i], robots[i], false), board));
     }
   }
 
@@ -1173,7 +1485,8 @@ int main(int argc, char ** argv)
         factory.registerBehaviorTreeFromFile(tree_file);
       }
 
-      return factory.createTree(bt_selection.mission ? "Mission" : "SafetyBranch", blackboard);
+      auto result = factory.createTree(bt_selection.mission ? "Mission" : "SafetyBranch", blackboard);
+      return result;
     };
 
   auto tree = build_tree();
@@ -1184,10 +1497,8 @@ int main(int argc, char ** argv)
     mission_progress->attach(tree, autonomous_tree_file);
   }
 
-  std::unique_ptr<BT::PublisherZMQ> publisher_zmq;
-  if (bt_selection.mission) {
-    publisher_zmq = std::make_unique<BT::PublisherZMQ>(tree);
-  }
+  std::unique_ptr<BT::PublisherZMQ> publisher_zmq =
+    std::make_unique<BT::PublisherZMQ>(tree);
   std::vector<BT::Tree> retired_trees;
 
   std::unique_ptr<sura_bt::SafetyAskCoordinator> safety_ask_coordinator;
@@ -1205,13 +1516,13 @@ int main(int argc, char ** argv)
       const std::shared_ptr<std_srvs::srv::Trigger::Request>,
       std::shared_ptr<std_srvs::srv::Trigger::Response> response)
     {
-      std::string mission_state;
-      if (blackboard->get("mission_state", mission_state) &&
-        mission_state == "running")
+      std::string mission_control;
+      if (blackboard->get("mission_control", mission_control) &&
+        mission_control == "running")
       {
         response->success = false;
         response->message =
-          "Cannot reload AutonomousBranch while mission_state='" + mission_state + "'";
+          "Cannot reload AutonomousBranch while mission_control='" + mission_control + "'";
         RCLCPP_WARN(
           ros_node->get_logger(),
           "%s",
@@ -1259,10 +1570,12 @@ int main(int argc, char ** argv)
 
   while (rclcpp::ok())
   {
+    for (auto & maintenance : safety_interlocks) {maintenance.tickRoot();}
     tree.tickRoot();
+    for (auto & maintenance : safety_policies) {maintenance.tickRoot();}
     if (safety_ask_coordinator) {safety_ask_coordinator->publishPending();}
     if (mission_progress) {
-      mission_progress->afterTick(safety_ask_coordinator && safety_ask_coordinator->pending());
+      mission_progress->afterTick();
     }
 
     if (!rclcpp::ok()) {break;}

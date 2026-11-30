@@ -84,6 +84,31 @@ endforeach()
 
 target_link_libraries(bt_runner yaml-cpp)
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_mission_control
+    test/test_mission_control.cpp
+    src/operation_mode_nodes.cpp
+    src/fleet_tree.cpp)
+  target_include_directories(test_mission_control PRIVATE include)
+  target_compile_features(test_mission_control PRIVATE cxx_std_17)
+  ament_target_dependencies(test_mission_control
+    rclcpp std_msgs diagnostic_msgs behaviortree_cpp_v3 sura_safety)
+  target_link_libraries(test_mission_control PkgConfig::TINYXML2)
+  ament_add_gtest(test_safety_controller_guard
+    test/test_safety_controller_guard.cpp
+    src/controller_switch_nodes.cpp)
+  target_include_directories(test_safety_controller_guard PRIVATE include)
+  target_compile_features(test_safety_controller_guard PRIVATE cxx_std_17)
+  ament_target_dependencies(test_safety_controller_guard
+    rclcpp
+    lifecycle_msgs
+    behaviortree_cpp_v3
+    controller_manager_msgs
+    sura_safety
+    sura_msgs)
+endif()
+
 install(
   DIRECTORY include/
   DESTINATION include

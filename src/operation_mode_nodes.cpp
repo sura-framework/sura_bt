@@ -1,6 +1,8 @@
 #include "sura_bt/operation_mode_nodes.hpp"
 
 #include "sura_bt/fleet_tree.hpp"
+#include "sura_safety/critical_safety_state.hpp"
+#include "sura_safety/safety_ask_state.hpp"
 
 #include <memory>
 #include <mutex>
@@ -131,6 +133,7 @@ BT::NodeStatus TeleopRequested::tick()
 
   if (!readAutonomousRequested(config(), topic))
   {
+    config().blackboard->set("autonomous_requested_seen", false);
     return BT::NodeStatus::SUCCESS;
   }
 
@@ -164,22 +167,31 @@ BT::NodeStatus AutonomousRequested::tick()
   const bool requested = readAutonomousRequested(config(), topic);
   if (!requested)
   {
-    was_requested_ = false;
+    config().blackboard->set("autonomous_requested_seen", false);
     return BT::NodeStatus::FAILURE;
   }
 
-  if (!was_requested_)
+  bool was_requested = false;
+  config().blackboard->get("autonomous_requested_seen", was_requested);
   {
-    std::string mission_state;
-    if (config().blackboard->get("mission_state", mission_state) &&
-      (mission_state == "completed" || mission_state == "aborted" ||
-      mission_state == "failed" || mission_state == "paused"))
+    std::string state;
+    config().blackboard->get("mission_control", state);
+    bool safety_pause = false;
+    config().blackboard->get("safety_pause_active", safety_pause);
+    std::shared_ptr<sura_safety::CriticalSafetyState> critical;
+    config().blackboard->get("critical_safety_state", critical);
+    std::shared_ptr<sura_safety::SafetyAskState> ask;
+    config().blackboard->get("safety_ask_state", ask);
+    if (((!was_requested && (state == "complete" || state == "failed")) ||
+      (state == "pause" && !safety_pause)) &&
+      (!critical || !critical->first()) &&
+      (!ask || ask->blocked_sources.empty()))
     {
-      config().blackboard->set("mission_state", std::string{"requested"});
+      config().blackboard->set("mission_control", std::string{"idle"});
     }
   }
 
-  was_requested_ = true;
+  config().blackboard->set("autonomous_requested_seen", true);
   return BT::NodeStatus::SUCCESS;
 }
 
@@ -320,7 +332,7 @@ BT::NodeStatus ReactiveParallel::tick()
   std::string robot_namespaces;
   if (config().blackboard->get("robot_namespaces", robot_namespaces))
   {
-    std::string combined = "run";
+    std::string combined = "running";
     for (const auto & robot : parseRobotNamespaces(robot_namespaces))
     {
       std::string request;
@@ -328,26 +340,42 @@ BT::NodeStatus ReactiveParallel::tick()
       {
         throw BT::RuntimeError("No mission_control state for robot ", robot);
       }
-      if (request == "abort")
+      if (request == "failed")
       {
-        combined = "abort";
+        combined = "failed";
       }
-      else if (request == "ask" && combined != "abort")
+      else if (request == "ask" && combined != "failed")
       {
         combined = "ask";
       }
-      else if (request == "pause" && combined != "abort" && combined != "ask")
+      else if (request == "pause" && combined != "failed" && combined != "ask")
       {
         combined = "pause";
       }
-      else if (request != "run" && request != "pause" && request != "ask" &&
-        request != "abort")
+      else if (request != "running" && request != "pause" && request != "ask" &&
+        request != "failed")
       {
         throw BT::RuntimeError(
           "Unknown mission_control state for robot ", robot, ": ", request);
       }
     }
-    config().blackboard->set("mission_control", combined);
+    std::string current;
+    config().blackboard->get("mission_control", current);
+    if (combined == "pause") {
+      fleet_safety_paused_ = true;
+      config().blackboard->set("safety_pause_active", true);
+      config().blackboard->set("mission_control", combined);
+    } else if (combined == "ask" || combined == "failed") {
+      fleet_safety_paused_ = false;
+      config().blackboard->set("safety_pause_active", false);
+      config().blackboard->set("mission_control", combined);
+    } else {
+      config().blackboard->set("safety_pause_active", false);
+      if (fleet_safety_paused_ && current == "pause") {
+        config().blackboard->set("mission_control", std::string{"running"});
+      }
+      fleet_safety_paused_ = false;
+    }
   }
 
   if (any_failure)
@@ -405,7 +433,7 @@ BT::PortsList MissionControl::providedPorts()
 
 const char * MissionControl::main_description()
 {
-  return "Runs mission children through recoverable safety errors and stops on abort.";
+  return "Runs the mission while running, waits on pause or ask, and stops on failed.";
 }
 
 void MissionControl::halt()
@@ -416,25 +444,16 @@ void MissionControl::halt()
 
 BT::NodeStatus MissionControl::tick()
 {
-  std::string mission_state;
-  if (config().blackboard->get("mission_state", mission_state) &&
-    (mission_state == "aborted" || mission_state == "failed"))
-  {
-    current_child_idx_ = 0;
-    haltChildren();
-    return BT::NodeStatus::FAILURE;
-  }
-
   std::string mission_control;
   if (config().blackboard->get("mission_control", mission_control))
   {
-    if (mission_control == "ask")
+    if (mission_control == "ask" || mission_control == "pause")
     {
       haltChildren();
       return BT::NodeStatus::RUNNING;
     }
 
-    if (mission_control == "abort")
+    if (mission_control == "failed")
     {
       current_child_idx_ = 0;
       haltChildren();
@@ -503,9 +522,9 @@ void MissionCompleted::onHalted()
 
 bool MissionCompleted::isCompleted() const
 {
-  std::string mission_state;
-  return config().blackboard->get("mission_state", mission_state) &&
-    mission_state == "completed";
+  std::string mission_control;
+  return config().blackboard->get("mission_control", mission_control) &&
+    mission_control == "complete";
 }
 
 TeleopSession::TeleopSession(

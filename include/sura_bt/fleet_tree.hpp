@@ -15,6 +15,9 @@ std::vector<std::string> robotsFromDiagnostics(
 
 std::string safetyTreeId(const std::string & robot_namespace);
 
+std::string safetyMaintenanceXml(
+  const std::string & file, const std::string & robot_namespace, bool interlocks);
+
 std::string resolvedSafetyTreeXml(
   const std::string & file,
   const std::string & robot_namespace);

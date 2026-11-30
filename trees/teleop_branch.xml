@@ -1,20 +1,24 @@
 <root>
 
   <BehaviorTree ID="TeleopBranch">
-    <Sequence name="teleop_branch">
-      <IfThenElse name="stop_mission_controllers_if_needed">
-        <VariableIsNot
-          name="mission_not_paused"
-          key="mission_state"
-          value="paused"
-        />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all"/>
-        <AlwaysSuccess name="mission_already_paused"/>
-      </IfThenElse>
+    <Fallback name="teleop_guard">
+      <VariableIs key="mission_control" value="failed"/>
+      <VariableIs key="mission_control" value="ask"/>
+      <Sequence name="teleop_branch">
+        <IfThenElse name="stop_mission_controllers_if_needed">
+          <VariableIsNot
+            name="mission_not_paused"
+            key="mission_control"
+            value="pause"
+          />
+          <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all"/>
+          <AlwaysSuccess name="mission_already_paused"/>
+        </IfThenElse>
 
-      <VariableSet name="mission_paused" key="mission_state" value="paused"/>
-      <TeleopSession name="manual_commands"/>
-    </Sequence>
+        <VariableSet name="mission_paused" key="mission_control" value="pause"/>
+        <TeleopSession name="manual_commands"/>
+      </Sequence>
+    </Fallback>
   </BehaviorTree>
 
 </root>

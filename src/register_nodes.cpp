@@ -1,4 +1,5 @@
 #include "sura_bt/register_nodes.hpp"
+#include "sura_bt/safety_execution.hpp"
 
 #include <string>
 
@@ -51,6 +52,8 @@ void registerNodes(BT::BehaviorTreeFactory & factory)
 
   registerNodeWithDescription<SetControllerInterlock>(
     factory, "SetControllerInterlock");
+  registerNodeWithDescription<DiagnosticControllerInterlock>(
+    factory, "DiagnosticControllerInterlock");
 
   registerNodeWithDescription<SurfaceAction>(
     factory, "SurfaceAction");
@@ -82,6 +85,9 @@ void registerNodes(BT::BehaviorTreeFactory & factory)
 
   registerNodeWithDescription<VariableIsNot>(
     factory, "VariableIsNot");
+
+  registerNodeWithDescription<SafetySequence>(factory, "SafetySequence");
+  registerNodeWithDescription<SafetyMaintenance>(factory, "SafetyMaintenance");
 
   registerNodeWithDescription<ReactiveParallel>(
     factory, "ReactiveParallel");

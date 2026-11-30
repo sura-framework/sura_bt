@@ -1,6 +1,9 @@
 #pragma once
 
 #include <map>
+#include <cstdint>
+#include <chrono>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -67,6 +70,7 @@ private:
   rclcpp::Client<SwitchController>::SharedPtr switch_client_;
   bool has_last_request_time_{false};
   rclcpp::Time last_request_time_;
+  uint64_t handled_incident_generation_{0};
 };
 
 class DeactivateSystem : public BT::SyncActionNode, protected ControllerSwitchBase
@@ -84,6 +88,7 @@ public:
 private:
   rclcpp::Client<SetHardwareComponentState>::SharedPtr hardware_client_;
   std::map<std::string, rclcpp::Time> last_request_time_;
+  std::map<std::string, uint64_t> handled_incident_generation_;
 };
 
 class SetControllerInterlock : public BT::SyncActionNode, protected ControllerSwitchBase
@@ -98,6 +103,9 @@ public:
 
   BT::NodeStatus tick() override;
 
+protected:
+  BT::NodeStatus updateInterlock(bool enabled, bool repeat);
+
 private:
   rclcpp::Client<ControllerInterlock>::SharedPtr interlock_client_;
   bool has_last_request_{false};
@@ -105,6 +113,17 @@ private:
   bool last_enabled_{false};
   std::string last_reason_;
   std::string last_controllers_;
+};
+
+class DiagnosticControllerInterlock : public SetControllerInterlock
+{
+public:
+  using SetControllerInterlock::SetControllerInterlock;
+  static BT::PortsList providedPorts();
+  static const char * main_description();
+  BT::NodeStatus tick() override;
+private:
+  bool fault_active_{false};
 };
 
 }  // namespace sura_bt

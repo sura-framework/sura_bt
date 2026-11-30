@@ -34,9 +34,6 @@ public:
   static const char * main_description();
 
   BT::NodeStatus tick() override;
-
-private:
-  bool was_requested_{false};
 };
 
 class VariableSet : public BT::SyncActionNode
@@ -90,6 +87,7 @@ public:
 
 private:
   BT::NodeStatus tick() override;
+  bool fleet_safety_paused_{false};
 };
 
 class MissionCheckpoint : public BT::DecoratorNode

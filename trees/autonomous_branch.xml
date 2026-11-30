@@ -1,7 +1,7 @@
 <root>
   <BehaviorTree ID="AutonomousBranch">
     <MissionControl name="mission_control">
-      <VariableSet name="mission_running" key="mission_state" value="running"/>
+      <VariableSet name="mission_running" key="mission_control" value="running"/>
       <Sequence name="force_movement_sequence">
         <ActivateControllers name="activate_body_force" controllers="body_force" robot_namespace="bluerov"/>
         <SendWrench name="send_negative_sway_force" force_y="-20.0" robot_namespace="bluerov" reason="Operator requested 20 newtons of force along negative sway axis"/>
@@ -10,7 +10,7 @@
         </Delay>
         <DeactivateControllers name="deactivate_body_force" controllers="body_force" robot_namespace="bluerov"/>
       </Sequence>
-      <VariableSet name="set_mission_completed" key="mission_state" value="completed"/>
+      <VariableSet name="set_mission_completed" key="mission_control" value="complete"/>
       <MissionCompleted name="mission_completed"/>
     </MissionControl>
   </BehaviorTree>

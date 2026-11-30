@@ -197,6 +197,11 @@ the mission remains paused and the chat shows the error.
 Mission Assistant receives `/sura_bt_runner/mission_status`, a transient-local
 JSON snapshot with mission state and recent node transitions. It announces
 mission starts, periodic progress, pauses, resumes and outcomes in the chat.
+The blackboard uses one `mission_control` state: `idle`, `running`, `pause`,
+`ask`, `complete`, or `failed`. `pause` suspends autonomous actions until the
+safety condition clears; `ask` waits for an operator decision. Both action
+failures and safety aborts use `failed`; the snapshot's `failure` or `safety`
+field explains the cause. The JSON `state` field uses the same six values.
 Routine action events stay out of the chat; progress and the final message
 summarize meaningful movements in plain language.
 When an action reports a reason for failure, `mission_status.message` and
@@ -214,3 +219,54 @@ cancellations.
 Read-only questions about mission context, sensors and ROS topics use the same
 chat without changing XML or resolving a pending safety decision. Topic samples
 are bounded before display; an ambiguous sensor prompts a choice of output.
+# Interlock automático por diagnóstico
+
+`DiagnosticControllerInterlock` recibe `robot_namespace`, `diagnostic`, `reason` y
+`controllers`. Debe ejecutarse tanto durante el fallo como durante la recuperación,
+por ejemplo antes del `Fallback` de seguridad. Bloquea con ERROR y, por defecto,
+con STALE o diagnóstico ausente (`stale_is_error="true"`). Al recuperarse, libera
+solo su `reason`. Envía una petición inicial y después únicamente al cambiar el
+estado; una petición fallida se registra en el log y se reintenta en el siguiente tick.
+La hoja devuelve FAILURE si el servicio falla. El runner ejecuta la gestión
+interna de interlocks sin detener la evaluación del árbol de respuesta.
+
+Esta hoja no consulta el estado de controladores ni reafirma periódicamente el
+bloqueo. Si se reinicia el arbitrador, debe reiniciarse también el BT para volver
+a aplicar el estado de los interlocks.
+
+
+## Prioridad de safety
+
+El árbol visible tiene un `ReactiveFallback` ordenado por peligro y ramas
+`SafetySequence`, con la condición y el comportamiento directamente como hijos.
+`SafetySequence` es reactiva: revisa la condición en cada ciclo y, si falla una
+acción, conserva la rama en RUNNING y reintenta el ciclo siguiente. No declara
+éxito ni permite ejecutar un caso menos prioritario por haber fallado su respuesta.
+Los errores de las acciones siguen apareciendo en sus estados y en el log.
+
+Los interlocks y la política de misión se configuran en `SafetyConfiguration`,
+fuera de `BehaviorTree`, en el mismo XML. El runner aplica los interlocks antes
+del árbol y actualiza la política de misión después de ejecutarlo. De esta forma
+se liberan los bloqueos al recuperarse un sensor aunque otra rama tenga prioridad.
+Esta sección no se incluye en el árbol publicado a Groot. El XML de respuesta
+solo contiene condiciones y comportamientos; no necesita SafetyRetry ni un
+ReactiveParallel auxiliar. La configuración se carga al arrancar el runner.
+
+`expected_state="ERROR|STALE"` permite ordenar cada caso por peligro real. Un diagnóstico
+ausente se atiende con la misma rama STALE.
+`SafetyOk` devuelve SUCCESS sin comprobar diagnósticos. Es la salida por defecto
+cuando ninguna de las ramas anteriores se selecciona.
+
+`SafetySequence once="true"` completa sus acciones una vez por episodio y recuerda
+los pasos ya completados. Por ejemplo, batería ejecuta SurfaceAction y después
+DeactivateSystem; si falla la desactivación, reintenta ese paso sin repetir la
+subida. Al recuperarse el diagnóstico, queda preparada para un episodio nuevo.
+El valor por defecto `once="false"` mantiene las respuestas continuas.
+
+En BlueROV, `Sensors/LeakSensors` activa el interlock interno `leak` para todos
+los controladores conmutables. Se desactivan una vez por episodio y el árbitro
+rechaza nuevas activaciones mientras exista ese bloqueo. La opción
+`release_only_on_ok="true"` conserva el bloqueo ante STALE, ausencia de datos o
+WARN después del error y lo libera al recibir OK, sin activar controladores.
+El bloqueo protege las peticiones que pasan por el arbitrador; una llamada
+directa al servicio de controller_manager no pasa por esa protección.
