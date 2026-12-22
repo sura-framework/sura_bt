@@ -10,6 +10,7 @@
 #include "rclcpp/rclcpp.hpp"
 
 #include "behaviortree_cpp_v3/action_node.h"
+#include "controller_manager_msgs/srv/list_controllers.hpp"
 #include "controller_manager_msgs/srv/set_hardware_component_state.hpp"
 #include "controller_manager_msgs/srv/switch_controller.hpp"
 #include "sura_msgs/srv/controller_interlock.hpp"
@@ -32,6 +33,8 @@ protected:
     const BT::NodeConfiguration & config);
 
   static std::string switchControllerServiceName(const std::string & robot_namespace);
+
+  static std::string listControllerServiceName(const std::string & robot_namespace);
 
   static std::string hardwareComponentServiceName(const std::string & robot_namespace);
 
@@ -68,6 +71,7 @@ public:
 
 private:
   rclcpp::Client<SwitchController>::SharedPtr switch_client_;
+  rclcpp::Client<controller_manager_msgs::srv::ListControllers>::SharedPtr list_client_;
   bool has_last_request_time_{false};
   rclcpp::Time last_request_time_;
   uint64_t handled_incident_generation_{0};
@@ -88,10 +92,9 @@ public:
 private:
   rclcpp::Client<SetHardwareComponentState>::SharedPtr hardware_client_;
   std::map<std::string, rclcpp::Time> last_request_time_;
-  std::map<std::string, uint64_t> handled_incident_generation_;
 };
 
-class SetControllerInterlock : public BT::SyncActionNode, protected ControllerSwitchBase
+class SetControllerInterlock : public BT::ActionNodeBase, protected ControllerSwitchBase
 {
 public:
   SetControllerInterlock(
@@ -102,6 +105,7 @@ public:
   static const char * main_description();
 
   BT::NodeStatus tick() override;
+  void halt() override {setStatus(BT::NodeStatus::IDLE);}
 
 protected:
   BT::NodeStatus updateInterlock(bool enabled, bool repeat);
@@ -113,6 +117,19 @@ private:
   bool last_enabled_{false};
   std::string last_reason_;
   std::string last_controllers_;
+};
+
+// Holds a controller interlock only while this behavior-tree branch is running.
+class ControllersInterlock : public SetControllerInterlock
+{
+public:
+  using SetControllerInterlock::SetControllerInterlock;
+  static BT::PortsList providedPorts();
+  static const char * main_description();
+  BT::NodeStatus tick() override;
+  void halt() override;
+private:
+  bool entered_{false};
 };
 
 class DiagnosticControllerInterlock : public SetControllerInterlock

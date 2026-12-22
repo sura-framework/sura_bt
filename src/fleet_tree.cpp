@@ -168,9 +168,7 @@ std::string safetyMaintenanceXml(
       }
     }
   }
-  if (!parallel->FirstChildElement()) {
-    parallel->InsertEndChild(output.NewElement("AlwaysSuccess"));
-  }
+  if (!parallel->FirstChildElement()) {return {};}
   resolveRobotNamespaceReferences(root, normalizedNamespace(robot_namespace));
   return xmlText(output);
 }

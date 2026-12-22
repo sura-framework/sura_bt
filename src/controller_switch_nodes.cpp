@@ -337,6 +337,37 @@ BT::NodeStatus callSwitchController(
   return BT::NodeStatus::SUCCESS;
 }
 
+bool allControllersInactive(
+  const rclcpp::Node::SharedPtr & ros_node,
+  const rclcpp::Client<controller_manager_msgs::srv::ListControllers>::SharedPtr & client,
+  const std::vector<std::string> & controllers)
+{
+  if (controllers.empty() || !client->wait_for_service(std::chrono::milliseconds(500))) {
+    return false;
+  }
+  auto request = std::make_shared<controller_manager_msgs::srv::ListControllers::Request>();
+  auto future = client->async_send_request(request);
+  if (rclcpp::spin_until_future_complete(
+      ros_node, future, std::chrono::seconds(1)) != rclcpp::FutureReturnCode::SUCCESS)
+  {
+    return false;
+  }
+  const auto response = future.get();
+  if (!response) {return false;}
+  std::map<std::string, std::string> states;
+  for (const auto & controller : response->controller) {
+    states[controller.name] = controller.state;
+  }
+  for (const auto & name : controllers) {
+    const auto state = states.find(name);
+    if (state == states.end() || state->second != "inactive")
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 std::vector<std::string> resolveControllers(
   const BT::NodeConfiguration & config,
   const std::string & controllers_text,
@@ -396,6 +427,16 @@ std::string ControllerSwitchBase::switchControllerServiceName(
   return "/" + normalized_namespace + "/controller/arbitrator/switch_controller";
 }
 
+std::string ControllerSwitchBase::listControllerServiceName(
+  const std::string & robot_namespace)
+{
+  const auto normalized_namespace = stripSlashes(robot_namespace);
+  if (normalized_namespace.empty()) {
+    return "/controller/controller_manager/list_controllers";
+  }
+  return "/" + normalized_namespace + "/controller/controller_manager/list_controllers";
+}
+
 std::string ControllerSwitchBase::hardwareComponentServiceName(
   const std::string & robot_namespace)
 {
@@ -439,8 +480,8 @@ BT::PortsList ActivateControllers::providedPorts()
 
 const char * ActivateControllers::main_description()
 {
-  return "Compatibilidad: cualquier plataforma con el servicio namespaced de ros2_control y "
-    "los controladores solicitados configurados; sus nombres disponibles dependen del robot.";
+  return "Activate the selected controller stack through the robot arbitrator; "
+    "SUCCESS only after a successful service response.";
 }
 
 BT::NodeStatus ActivateControllers::tick()
@@ -504,8 +545,11 @@ DeactivateControllers::DeactivateControllers(
   const BT::NodeConfiguration & config)
 : BT::SyncActionNode(name, config)
 {
+  const auto robot_namespace = requiredRobotNamespace(*this);
   switch_client_ = getRosNode(config)->create_client<SwitchController>(
-    switchControllerServiceName(requiredRobotNamespace(*this)));
+    switchControllerServiceName(robot_namespace));
+  list_client_ = getRosNode(config)->create_client<controller_manager_msgs::srv::ListControllers>(
+    listControllerServiceName(robot_namespace));
 }
 
 BT::PortsList DeactivateControllers::providedPorts()
@@ -515,8 +559,8 @@ BT::PortsList DeactivateControllers::providedPorts()
 
 const char * DeactivateControllers::main_description()
 {
-  return "Compatibilidad: cualquier plataforma con el servicio namespaced de ros2_control y "
-    "los controladores solicitados configurados; sus nombres disponibles dependen del robot.";
+  return "Deactivate selected controllers through the robot arbitrator; SUCCESS after "
+    "a successful response or confirmation that all selected controllers are inactive.";
 }
 
 BT::NodeStatus DeactivateControllers::tick()
@@ -568,7 +612,7 @@ BT::NodeStatus DeactivateControllers::tick()
     return BT::NodeStatus::SUCCESS;
   }
 
-  const auto status = callSwitchController(
+  const auto request_status = callSwitchController(
     ros_node,
     switch_client_,
     {},
@@ -576,20 +620,27 @@ BT::NodeStatus DeactivateControllers::tick()
     false,
     true,
     2.0);
-
-  if (status == BT::NodeStatus::SUCCESS)
-  {
-    if (generation) {handled_incident_generation_ = *generation;}
-    last_request_time_ = now;
-    has_last_request_time_ = true;
-
-    RCLCPP_INFO(
+  if (!allControllersInactive(ros_node, list_client_, controllers)) {
+    RCLCPP_ERROR(
       ros_node->get_logger(),
-      "[sura_bt] Deactivated controllers: %s",
-      controllers_text.value().c_str());
+      "[sura_bt] Deactivation is not confirmed: requested controllers are not all inactive");
+    return BT::NodeStatus::FAILURE;
+  }
+  if (request_status == BT::NodeStatus::FAILURE) {
+    RCLCPP_WARN(
+      ros_node->get_logger(),
+      "[sura_bt] Deactivation request failed, but all requested controllers are inactive");
   }
 
-  return status;
+  if (generation) {handled_incident_generation_ = *generation;}
+  last_request_time_ = now;
+  has_last_request_time_ = true;
+
+  RCLCPP_INFO(
+    ros_node->get_logger(),
+    "[sura_bt] Deactivated controllers: %s",
+    controllers_text.value().c_str());
+  return BT::NodeStatus::SUCCESS;
 }
 
 DeactivateSystem::DeactivateSystem(
@@ -611,17 +662,14 @@ BT::PortsList DeactivateSystem::providedPorts()
     BT::InputPort<double>(
       "cooldown_sec",
       5.0,
-      "Minimum time between repeated deactivation requests for the same system, in seconds."),
-    BT::InputPort<std::string>(
-      "incident_diagnostic", std::string{},
-      "When set, deactivate once per critical diagnostic incident.")
+      "Minimum time between repeated deactivation requests for the same system, in seconds.")
   };
 }
 
 const char * DeactivateSystem::main_description()
 {
-  return "Compatibilidad: cualquier plataforma que exponga el servicio namespaced de gestión "
-    "de hardware; los sistemas/componentes válidos dependen de su configuración.";
+  return "Deactivate one hardware component through ros2_control; retries after service failure "
+    "and limits successful requests with cooldown_sec.";
 }
 
 BT::NodeStatus DeactivateSystem::tick()
@@ -649,18 +697,9 @@ BT::NodeStatus DeactivateSystem::tick()
     return BT::NodeStatus::FAILURE;
   }
 
-  const auto incident_diagnostic = getInput<std::string>("incident_diagnostic");
-  const auto generation = incidentGeneration(
-    config(), incident_diagnostic ? incident_diagnostic.value() : "");
-  if (generation && handled_incident_generation_[component_name] == *generation) {
-    return BT::NodeStatus::SUCCESS;
-  }
-
   const auto now = ros_node->now();
   const auto last_request = last_request_time_.find(component_name);
   if (last_request != last_request_time_.end() &&
-    !(generation && handled_incident_generation_[component_name] != 0 &&
-      handled_incident_generation_[component_name] != *generation) &&
     (now - last_request->second).seconds() < cooldown)
   {
     RCLCPP_DEBUG(
@@ -709,7 +748,6 @@ BT::NodeStatus DeactivateSystem::tick()
     return BT::NodeStatus::FAILURE;
   }
 
-  if (generation) {handled_incident_generation_[component_name] = *generation;}
   last_request_time_[component_name] = now;
 
   RCLCPP_WARN(
@@ -722,7 +760,7 @@ BT::NodeStatus DeactivateSystem::tick()
 SetControllerInterlock::SetControllerInterlock(
   const std::string & name,
   const BT::NodeConfiguration & config)
-: BT::SyncActionNode(name, config)
+: BT::ActionNodeBase(name, config)
 {
   interlock_client_ = getRosNode(config)->create_client<ControllerInterlock>(
     controllerInterlockServiceName(requiredRobotNamespace(*this)));
@@ -764,23 +802,26 @@ BT::NodeStatus SetControllerInterlock::updateInterlock(bool enabled, bool repeat
   auto reason = getInput<std::string>("reason");
   auto controllers_text = getInput<std::string>("controllers");
 
-  if (!reason)
+  if (!reason || trim(reason.value()).empty())
   {
     RCLCPP_ERROR(
       ros_node->get_logger(),
-      "[sura_bt] SetControllerInterlock requires enabled and reason inputs");
-    return BT::NodeStatus::FAILURE;
-  }
-
-  if (enabled && !controllers_text)
-  {
-    RCLCPP_ERROR(
-      ros_node->get_logger(),
-      "[sura_bt] SetControllerInterlock requires controllers input when enabled=true");
+      "[sura_bt] SetControllerInterlock requires a non-empty reason");
     return BT::NodeStatus::FAILURE;
   }
 
   const std::string controllers_value = controllers_text ? controllers_text.value() : "";
+  const auto selected = splitControllers(controllers_value);
+  const std::vector<std::string> blocked_controllers = enabled ?
+    (isAllControllersRequest(selected) ? getSwitchableControllers(config()) : selected) :
+    std::vector<std::string>{};
+  if (enabled && blocked_controllers.empty())
+  {
+    RCLCPP_ERROR(
+      ros_node->get_logger(),
+      "[sura_bt] SetControllerInterlock requires at least one controller when enabled=true");
+    return BT::NodeStatus::FAILURE;
+  }
   const auto now = ros_node->now();
   constexpr double repeat_cooldown_sec = 1.0;
   if (has_last_request_ &&
@@ -805,12 +846,7 @@ BT::NodeStatus SetControllerInterlock::updateInterlock(bool enabled, bool repeat
   request->command = ControllerInterlock::Request::SET;
   request->enabled = enabled;
   request->reason = reason.value();
-  if (controllers_text)
-  {
-    const auto controllers = splitControllers(controllers_text.value());
-    request->blocked_controllers = isAllControllersRequest(controllers) ?
-      getSwitchableControllers(config()) : controllers;
-  }
+  request->blocked_controllers = blocked_controllers;
 
   auto future = interlock_client_->async_send_request(request);
   const auto result = rclcpp::spin_until_future_complete(
@@ -836,7 +872,8 @@ BT::NodeStatus SetControllerInterlock::updateInterlock(bool enabled, bool repeat
     return BT::NodeStatus::FAILURE;
   }
 
-  if (enabled)
+  if (enabled && (!has_last_request_ || !last_enabled_ ||
+    last_reason_ != reason.value() || last_controllers_ != controllers_value))
   {
     RCLCPP_WARN(
       ros_node->get_logger(),
@@ -852,21 +889,62 @@ BT::NodeStatus SetControllerInterlock::updateInterlock(bool enabled, bool repeat
   return BT::NodeStatus::SUCCESS;
 }
 
+BT::PortsList ControllersInterlock::providedPorts()
+{
+  return {
+    BT::InputPort<std::string>("robot_namespace", "Robot namespace whose controllers are blocked."),
+    BT::InputPort<std::string>("reason", "Reason used to release only this branch interlock."),
+    BT::InputPort<std::string>("controllers", "Controllers blocked while this branch runs.")
+  };
+}
+
+const char * ControllersInterlock::main_description()
+{
+  return "Block controllers while this branch runs; release when it is halted.";
+}
+
+BT::NodeStatus ControllersInterlock::tick()
+{
+  entered_ = true;
+  // A failed service request is retried on the next tick without leaving the branch.
+  updateInterlock(true, true);
+  return BT::NodeStatus::RUNNING;
+}
+
+void ControllersInterlock::halt()
+{
+  if (entered_) {
+    if (updateInterlock(false, false) == BT::NodeStatus::SUCCESS) {
+      entered_ = false;
+    } else {
+      const auto reason = getInput<std::string>("reason");
+      RCLCPP_ERROR(
+        getRosNode(config())->get_logger(),
+        "[sura_bt] Branch interlock release failed; reason=%s remains blocked",
+        reason ? reason.value().c_str() : "unknown");
+    }
+  }
+  SetControllerInterlock::halt();
+}
+
 BT::PortsList DiagnosticControllerInterlock::providedPorts()
 {
-  auto ports = SetControllerInterlock::providedPorts();
-  ports.erase("enabled");
-  ports.insert(BT::InputPort<std::string>("diagnostic", "Diagnostic controlling the interlock."));
-  ports.insert(BT::InputPort<std::string>("expected_state", "", "Exact state: ERROR, STALE or WARNING; empty uses stale_is_error."));
-  ports.insert(BT::InputPort<bool>("stale_is_error", true, "Block when diagnostics are stale or missing."));
-  ports.insert(BT::InputPort<bool>(
-    "release_only_on_ok", false, "Once blocked, require an OK diagnostic to release this reason."));
-  return ports;
+  return {
+    BT::InputPort<std::string>("robot_namespace", "Robot namespace whose interlock is changed."),
+    BT::InputPort<std::string>("diagnostic", "Diagnostic controlling the interlock."),
+    BT::InputPort<std::string>("reason", "Reason used to release only this interlock."),
+    BT::InputPort<std::string>("controllers", "Comma-separated controllers to block, or 'all'."),
+    BT::InputPort<std::string>("expected_state", "ERROR_OR_STALE",
+      "Diagnostic level: ERROR, STALE, WARNING, or ERROR_OR_STALE."),
+    BT::InputPort<bool>(
+      "release_only_on_ok", false, "Once blocked, require an OK diagnostic to release this reason.")
+  };
 }
 
 const char * DiagnosticControllerInterlock::main_description()
 {
-  return "Maintains a diagnostic interlock; reports service failures and retries next tick.";
+  return "Block controllers while the selected diagnostic matches; RUNNING while blocked, "
+    "SUCCESS after release, and FAILURE on service errors.";
 }
 
 BT::NodeStatus DiagnosticControllerInterlock::tick()
@@ -876,22 +954,20 @@ BT::NodeStatus DiagnosticControllerInterlock::tick()
   const auto monitor = config().blackboard->get<std::shared_ptr<sura_safety::DiagnosticsMonitor>>(
     "diagnostics_monitor");
   const auto status = monitor->getStatus(diagnostic.value());
-  const bool stale_is_error = getInput<bool>("stale_is_error").value();
-  bool enabled = status ?
-    (status->level == diagnostic_msgs::msg::DiagnosticStatus::ERROR ||
-    (stale_is_error && status->level == diagnostic_msgs::msg::DiagnosticStatus::STALE)) :
-    stale_is_error;
   const auto exact_input = getInput<std::string>("expected_state");
-  const auto exact = exact_input ? exact_input.value() : std::string{};
-  if (!exact.empty()) {
-    if (exact == "STALE") {
-      enabled = !status || status->level == diagnostic_msgs::msg::DiagnosticStatus::STALE;
-    } else if (exact == "ERROR" || exact == "WARNING") {
-      enabled = status && status->level == (exact == "ERROR" ?
-        diagnostic_msgs::msg::DiagnosticStatus::ERROR : diagnostic_msgs::msg::DiagnosticStatus::WARN);
-    } else {
-      throw BT::RuntimeError("Unknown interlock expected_state: ", exact);
-    }
+  const auto exact = exact_input ? exact_input.value() : std::string{"ERROR_OR_STALE"};
+  bool enabled = false;
+  if (exact == "STALE") {
+    enabled = !status || status->level == diagnostic_msgs::msg::DiagnosticStatus::STALE;
+  } else if (exact == "ERROR") {
+    enabled = status && status->level == diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+  } else if (exact == "WARNING") {
+    enabled = status && status->level == diagnostic_msgs::msg::DiagnosticStatus::WARN;
+  } else if (exact == "ERROR_OR_STALE") {
+    enabled = !status || status->level == diagnostic_msgs::msg::DiagnosticStatus::ERROR ||
+      status->level == diagnostic_msgs::msg::DiagnosticStatus::STALE;
+  } else {
+    throw BT::RuntimeError("Unknown interlock expected_state: ", exact);
   }
   if (getInput<bool>("release_only_on_ok").value()) {
     if (enabled) {fault_active_ = true;}
@@ -901,7 +977,12 @@ BT::NodeStatus DiagnosticControllerInterlock::tick()
   } else {
     fault_active_ = enabled;
   }
-  return updateInterlock(fault_active_, false);
+  const auto result = updateInterlock(fault_active_, fault_active_);
+  if (result == BT::NodeStatus::SUCCESS && fault_active_)
+  {
+    return BT::NodeStatus::RUNNING;
+  }
+  return result;
 }
 
 }  // namespace sura_bt

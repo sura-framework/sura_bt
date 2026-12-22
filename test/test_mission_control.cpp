@@ -169,45 +169,68 @@ TEST(SafetyConfigurationTest, MaintenanceIsLoadedButNotPublishedInResponseTree)
   const auto policies = sura_bt::safetyMaintenanceXml(path.string(), "robot_a", false);
   EXPECT_NE(policies.find("UpdateMissionControlFromSafety"), std::string::npos);
   EXPECT_EQ(policies.find("DiagnosticControllerInterlock"), std::string::npos);
+  {
+    std::ofstream out(path);
+    out << "<root><BehaviorTree ID=\"SafetyBranch\"><SafetyOk/>"
+      "</BehaviorTree></root>";
+  }
+  EXPECT_TRUE(sura_bt::safetyMaintenanceXml(path.string(), "robot_a", true).empty());
+  EXPECT_TRUE(sura_bt::safetyMaintenanceXml(path.string(), "robot_a", false).empty());
   std::filesystem::remove(path);
 }
 
-TEST(SafetyPriorityTest, OnceResponseKeepsCompletedStepsAndRearmsAfterRecovery)
+TEST(SafetyPriorityTest, InterlockReleaseFailureKeepsBranchRunning)
+{
+  BT::BehaviorTreeFactory factory;
+  factory.registerNodeType<sura_bt::SafetySequence>("SafetySequence");
+  bool interlock_ok = false;
+  int release_attempts = 0;
+  factory.registerSimpleCondition("NoFault", [](BT::TreeNode &) {
+    return BT::NodeStatus::FAILURE;
+  });
+  factory.registerSimpleAction("Response", [](BT::TreeNode &) {
+    return BT::NodeStatus::SUCCESS;
+  });
+  factory.registerSimpleAction("Interlock", [&](BT::TreeNode &) {
+    ++release_attempts;
+    return interlock_ok ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+  });
+  auto tree = factory.createTreeFromText(
+    "<root><BehaviorTree ID=\"Test\">"
+    "<SafetySequence maintain_last_child=\"true\">"
+    "<NoFault/><Response/><Interlock/>"
+    "</SafetySequence></BehaviorTree></root>");
+  EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::RUNNING);
+  EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::RUNNING);
+  EXPECT_EQ(release_attempts, 2);
+  interlock_ok = true;
+  EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(release_attempts, 3);
+}
+
+TEST(SafetyPriorityTest, ResponseRepeatsWhileFaultIsActive)
 {
   BT::BehaviorTreeFactory factory;
   factory.registerNodeType<sura_bt::SafetySequence>("SafetySequence");
   bool error = true;
-  bool deactivate_ok = false;
-  int surface_requests = 0;
-  int deactivate_requests = 0;
+  int response_ticks = 0;
   factory.registerSimpleCondition("Error", [&](BT::TreeNode &) {
     return error ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
   });
-  factory.registerSimpleAction("Surface", [&](BT::TreeNode &) {
-    ++surface_requests;
+  factory.registerSimpleAction("Response", [&](BT::TreeNode &) {
+    ++response_ticks;
     return BT::NodeStatus::SUCCESS;
   });
-  factory.registerSimpleAction("Deactivate", [&](BT::TreeNode &) {
-    ++deactivate_requests;
-    return deactivate_ok ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
-  });
   auto tree = factory.createTreeFromText(
-    "<root><BehaviorTree ID=\"Test\"><SafetySequence once=\"true\">"
-    "<Error/><Surface/><Deactivate/></SafetySequence></BehaviorTree></root>");
-  EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::RUNNING);
-  EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::RUNNING);
-  EXPECT_EQ(surface_requests, 1);
-  EXPECT_EQ(deactivate_requests, 2);
-  deactivate_ok = true;
+    "<root><BehaviorTree ID=\"Test\"><SafetySequence>"
+    "<Error/><Response/></SafetySequence></BehaviorTree></root>");
   EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::SUCCESS);
-  tree.haltTree(); // A priority interruption must not erase completed work.
   EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::SUCCESS);
-  EXPECT_EQ(surface_requests, 1);
-  EXPECT_EQ(deactivate_requests, 3);
+  EXPECT_EQ(response_ticks, 2);
   error = false;
   EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(response_ticks, 2);
   error = true;
   EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::SUCCESS);
-  EXPECT_EQ(surface_requests, 2);
-  EXPECT_EQ(deactivate_requests, 4);
+  EXPECT_EQ(response_ticks, 3);
 }

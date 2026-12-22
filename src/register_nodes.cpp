@@ -52,6 +52,8 @@ void registerNodes(BT::BehaviorTreeFactory & factory)
 
   registerNodeWithDescription<SetControllerInterlock>(
     factory, "SetControllerInterlock");
+  registerNodeWithDescription<ControllersInterlock>(
+    factory, "ControllersInterlock");
   registerNodeWithDescription<DiagnosticControllerInterlock>(
     factory, "DiagnosticControllerInterlock");
 
@@ -88,6 +90,7 @@ void registerNodes(BT::BehaviorTreeFactory & factory)
 
   registerNodeWithDescription<SafetySequence>(factory, "SafetySequence");
   registerNodeWithDescription<SafetyMaintenance>(factory, "SafetyMaintenance");
+  registerNodeWithDescription<OncePerFault>(factory, "OncePerFault");
 
   registerNodeWithDescription<ReactiveParallel>(
     factory, "ReactiveParallel");

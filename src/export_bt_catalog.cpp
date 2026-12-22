@@ -113,7 +113,7 @@ nlohmann::json buildCatalogJson(const BT::BehaviorTreeFactory & factory)
 
     catalog["nodes"][node_id] =
       manifestToJson(factory.manifests().at(node_id));
-    if (node_id == "DeactivateControllers" || node_id == "DeactivateSystem") {
+    if (node_id == "DeactivateControllers") {
       // An empty optional string default is indistinguishable from no default
       // in the v3 PortInfo representation.
       auto & incident = catalog["nodes"][node_id]["ports"]["incident_diagnostic"];

@@ -779,7 +779,7 @@ static std::vector<std::string> startupDiagnostics(const std::string & safety_tr
         const char * diagnostic = child->Attribute("diagnostic");
         if (diagnostic &&
           (child->Attribute("expected_state", "STALE") ||
-          child->BoolAttribute("stale_is_error", false) ||
+          child->Attribute("expected_state", "ERROR_OR_STALE") ||
           child->BoolAttribute("latch_until_reset", false)))
         {
           names.insert(diagnostic);
@@ -1446,10 +1446,18 @@ int main(int argc, char ** argv)
           board->addSubtreeRemapping(key, std::string(key) + "_" + robots[i]);
         }
       }
-      safety_interlocks.push_back(maintenance_factory.createTreeFromText(
-        sura_bt::safetyMaintenanceXml(safety_tree_files[i], robots[i], true), board));
-      safety_policies.push_back(maintenance_factory.createTreeFromText(
-        sura_bt::safetyMaintenanceXml(safety_tree_files[i], robots[i], false), board));
+      const auto interlocks_xml =
+        sura_bt::safetyMaintenanceXml(safety_tree_files[i], robots[i], true);
+      if (!interlocks_xml.empty()) {
+        safety_interlocks.push_back(maintenance_factory.createTreeFromText(
+          interlocks_xml, board));
+      }
+      const auto policies_xml =
+        sura_bt::safetyMaintenanceXml(safety_tree_files[i], robots[i], false);
+      if (!policies_xml.empty()) {
+        safety_policies.push_back(maintenance_factory.createTreeFromText(
+          policies_xml, board));
+      }
     }
   }
 
