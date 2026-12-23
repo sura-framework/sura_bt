@@ -601,9 +601,7 @@ std::string GoToPoseUnderwaterBackend::actionName(const BT::NodeConfiguration &)
 
 std::string GoToPoseUnderwaterBackend::lifecycleNodeName(const BT::NodeConfiguration &) const
 {
-  // actions.launch.py keeps the lifecycle node in the root namespace; only its
-  // action endpoint is namespaced per robot.
-  return "/go_to_pose_lifecycle_action_node";
+  return "/" + requiredRobotNamespace(*this) + "/go_to_pose_lifecycle_action_node";
 }
 
 bool GoToPoseUnderwaterBackend::prepareLifecycle(
@@ -986,9 +984,7 @@ std::string GoToPoseSurfaceBackend::actionName(const BT::NodeConfiguration &) co
 
 std::string GoToPoseSurfaceBackend::lifecycleNodeName(const BT::NodeConfiguration &) const
 {
-  // actions.launch.py keeps lifecycle node names at the root namespace while
-  // the action endpoint itself is explicitly namespaced by robot_namespace.
-  return "/go_to_pose_usv_lifecycle_action_node";
+  return "/" + requiredRobotNamespace(*this) + "/go_to_pose_usv_lifecycle_action_node";
 }
 
 bool GoToPoseSurfaceBackend::prepareLifecycle(
@@ -1385,9 +1381,10 @@ void OrbitPointAction::stopLifecycle(const rclcpp::Node::SharedPtr & node)
 bool OrbitPointAction::getLifecycleState(
   const rclcpp::Node::SharedPtr & node, uint8_t & state, double timeout_sec)
 {
-  constexpr auto lifecycle_name = "/orbit_point_lifecycle_action_node";
+  const auto lifecycle_name =
+    "/" + requiredRobotNamespace(*this) + "/orbit_point_lifecycle_action_node";
   auto client = node->create_client<lifecycle_msgs::srv::GetState>(
-    std::string(lifecycle_name) + "/get_state");
+    lifecycle_name + "/get_state");
   if (!client->wait_for_service(std::chrono::duration<double>(timeout_sec))) {
     RCLCPP_ERROR(node->get_logger(), "[sura_bt] OrbitPoint get_state service unavailable");
     return false;
@@ -1407,9 +1404,10 @@ bool OrbitPointAction::getLifecycleState(
 bool OrbitPointAction::changeLifecycleState(
   const rclcpp::Node::SharedPtr & node, uint8_t transition, double timeout_sec)
 {
-  constexpr auto lifecycle_name = "/orbit_point_lifecycle_action_node";
+  const auto lifecycle_name =
+    "/" + requiredRobotNamespace(*this) + "/orbit_point_lifecycle_action_node";
   auto client = node->create_client<lifecycle_msgs::srv::ChangeState>(
-    std::string(lifecycle_name) + "/change_state");
+    lifecycle_name + "/change_state");
   if (!client->wait_for_service(std::chrono::duration<double>(timeout_sec))) {
     RCLCPP_ERROR(node->get_logger(), "[sura_bt] OrbitPoint change_state service unavailable");
     return false;

@@ -12,21 +12,60 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
-TOPIC = "/sura_bt_runner/safety_ask"
-MISSION_TOPIC = "/sura_bt_runner/mission_status"
+RUNNER = "/sura_bt_runner"
 WORKSPACE = Path(os.environ.get("SURA_WS_META", Path(__file__).resolve().parents[3]))
 
 
-def listen():
+def runners(node):
+    """Return the running bt_runner nodes: one per robot, or one in the root for a fleet."""
+    suffix = RUNNER + "/safety_ask"
+    status_suffix = RUNNER + "/mission_status"
+    found = set()
+    for name, _ in node.get_topic_names_and_types():
+        for ending in (suffix, status_suffix):
+            if name.endswith(ending) and node.count_publishers(name) > 0:
+                found.add(name[:-len(ending)] + RUNNER)
+    return sorted(found)
+
+
+def find_runner(node, robot, timeout_s):
+    """Return the runner of a robot or, without a robot, the only one that is running."""
+    if robot:
+        return "/" + robot.strip("/") + RUNNER
+    end = time.monotonic() + timeout_s
+    found = runners(node)
+    while not found and time.monotonic() < end:
+        rclpy.spin_once(node, timeout_sec=0.1)
+        found = runners(node)
+    if len(found) > 1:
+        raise RuntimeError(f"Several robots are running, choose one with --robot: {', '.join(found)}")
+    return found[0] if found else None
+
+
+def listen(robot):
     rclpy.init()
     node = rclpy.create_node("sura_safety_ask_listener")
     qos = QoSProfile(depth=1)
     qos.reliability = ReliabilityPolicy.RELIABLE
     qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
-    node.create_subscription(String, TOPIC, lambda msg: print(msg.data or "{}", flush=True), qos)
-    node.create_subscription(String, MISSION_TOPIC,
-                             lambda msg: print(json.dumps({"mission_status": json.loads(msg.data)},
-                                                          ensure_ascii=False), flush=True), qos)
+    listened = set()
+
+    def follow_runners():
+        # A runner can start after this script, so new ones are looked for all the time.
+        for runner in [find_runner(node, robot, 0.0)] if robot else runners(node):
+            if runner in listened:
+                continue
+            listened.add(runner)
+            node.create_subscription(
+                String, runner + "/safety_ask",
+                lambda msg: print(msg.data or "{}", flush=True), qos)
+            node.create_subscription(
+                String, runner + "/mission_status",
+                lambda msg: print(json.dumps({"mission_status": json.loads(msg.data)},
+                                             ensure_ascii=False), flush=True), qos)
+
+    follow_runners()
+    node.create_timer(1.0, follow_runners)
     try:
         rclpy.spin(node)
     finally:
@@ -34,15 +73,20 @@ def listen():
         rclpy.shutdown()
 
 
-def mission_status():
+def mission_status(robot):
     rclpy.init()
     node = rclpy.create_node("sura_mission_status_reader")
     qos = QoSProfile(depth=1)
     qos.reliability = ReliabilityPolicy.RELIABLE
     qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
     received = []
-    node.create_subscription(String, MISSION_TOPIC, lambda msg: received.append(msg.data), qos)
     try:
+        runner = find_runner(node, robot, 2.0)
+        if runner is None:
+            print("{}", flush=True)
+            return
+        node.create_subscription(
+            String, runner + "/mission_status", lambda msg: received.append(msg.data), qos)
         end = time.monotonic() + 2.0
         while not received and time.monotonic() < end:
             rclpy.spin_once(node, timeout_sec=0.1)
@@ -52,11 +96,14 @@ def mission_status():
         rclpy.shutdown()
 
 
-def resolve(action):
+def resolve(action, robot):
     rclpy.init()
     node = rclpy.create_node("sura_safety_ask_client")
-    service = "/sura_bt_runner/resume_safety_ask" if action == "resume" else "/sura_bt_runner/abort_safety_ask"
     try:
+        runner = find_runner(node, robot, 5.0)
+        if runner is None:
+            raise RuntimeError("No sura_bt_runner is running")
+        service = f"{runner}/{action}_safety_ask"
         client = node.create_client(Trigger, service)
         if not client.wait_for_service(timeout_sec=5.0):
             raise RuntimeError(f"Service unavailable: {service}")
@@ -205,9 +252,9 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "listen":
-            listen()
+            listen(args.robot)
         elif args.command == "status":
-            mission_status()
+            mission_status(args.robot)
         elif args.command == "sample":
             sample_topic(args.topic)
         elif args.command in {"cameras", "capture"}:
@@ -218,7 +265,7 @@ def main():
             else:
                 capture(args.robot, args.topic)
         else:
-            resolve(args.command)
+            resolve(args.command, args.robot)
     except Exception as error:
         print(json.dumps({"error": str(error)}), flush=True)
         raise SystemExit(1)

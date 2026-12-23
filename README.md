@@ -5,8 +5,18 @@ elegido para `robot_namespace` desde `sura_safety` y, si se activa la misión,
 los árboles de teleoperación y autonomía de este paquete.
 
 ```bash
-ros2 run sura_bt bt_runner --ros-args -p robot_namespace:=bluerov
+ros2 run sura_bt bt_runner --ros-args -r __ns:=/bluerov -p robot_namespace:=bluerov
 ```
+
+Cada robot tiene su propio runner, `/<robot_namespace>/sura_bt_runner`, y
+`sura_bringup` lo lanza así. El modo flota, un solo runner para varios robots,
+sigue disponible lanzándolo a mano, sin namespace:
+
+```bash
+ros2 run sura_bt bt_runner --ros-args -p robot_namespace:="bluerov,blueboat"
+```
+
+En ese modo sus topics y servicios quedan en `/sura_bt_runner/...`.
 
 Sin `robot_namespace`, espera a descubrir robots en `/diagnostics_agg`.
 
@@ -31,7 +41,7 @@ XML; el archivo debe definir un árbol con ID `SafetyBranch`.
 teleoperación y autonomía. Con `mission: false` solo se ejecuta seguridad: no
 se generan perfiles de misión ni se ofrece la recarga del árbol autónomo. Una
 alerta `SafetyErrorAsk` se resuelve con los servicios habituales
-`/sura_bt_runner/resume_safety_ask` y `/sura_bt_runner/abort_safety_ask`, sin
+`/<robot_namespace>/sura_bt_runner/resume_safety_ask` y `/<robot_namespace>/sura_bt_runner/abort_safety_ask`, sin
 recargar una misión. También se admite `safety: false, mission: true` para
 lanzar únicamente teleoperación y autonomía. Ambos valores en `false` son un
 error. Si falta `bt`, ambos quedan en `true` para conservar el arranque anterior.
@@ -102,7 +112,7 @@ la misión ejecute `AvoidObstacle`.
 # OrbitPointAction
 
 `OrbitPointAction` ejecuta una vuelta alrededor de un punto con un robot submarino.
-Configura y activa `/orbit_point_lifecycle_action_node`, envía la acción a
+Configura y activa `/<robot_namespace>/orbit_point_lifecycle_action_node`, envía la acción a
 `/<robot_namespace>/actions/orbit_point` y cancela el objetivo si el árbol se detiene.
 El servidor selecciona el modo de control, libera la intención y se desactiva al terminar.
 Necesita un robot submarino con control de velocidad lateral y el servidor `OrbitPoint`
@@ -159,7 +169,7 @@ Confirm it against `ros2 topic list` on the robot if the ZED wrapper version dif
 ## Safety decision workflow
 
 `SafetyErrorAsk` pauses the autonomous BT subtree and publishes a transient-local
-JSON event on `/sura_bt_runner/safety_ask`. The event contains the robot/diagnostic
+JSON event on `/<robot_namespace>/sura_bt_runner/safety_ask`. The event contains the robot/diagnostic
 source, diagnostic detail, mission XML path, configured robot profile path and
 completed action checkpoint keys and a checkpointed tree snapshot.
 `SafetyAskCoordinator` owns the ROS event, pause handshake and reload guards;
@@ -182,19 +192,20 @@ complete revised `AutonomousBranch`. Required inputs are checked before the
 file is written. `bt_runner` refuses a safety reload if the XML is unchanged or
 if any completed checkpoint has moved or changed. If the reload fails, the
 agent restores the previous XML and leaves the mission paused. After a
-successful reload, the agent calls `/sura_bt_runner/resume_safety_ask`; an
-explicitly confirmed termination calls `/sura_bt_runner/abort_safety_ask`.
+successful reload, the agent calls `/<robot_namespace>/sura_bt_runner/resume_safety_ask`; an
+explicitly confirmed termination calls `/<robot_namespace>/sura_bt_runner/abort_safety_ask`.
 An interrupted action starts again after resume; completed checkpointed actions
 are skipped. The checkpoint set is in memory and is lost when bt_runner restarts.
 
 `src/sura_bt/scripts/safety_ask_bridge.py` handles only local ROS event, camera
-and service operations. The mission agent uses the existing Gemini configuration
+and service operations. Without `--robot` it uses the runner that is running; with
+several robots, `status`, `resume` and `abort` need `--robot <robot_namespace>`. The mission agent uses the existing Gemini configuration
 in `tools/mission_generator/.env`; the XML, profiles, diagnostic and dialogue
 are sent to the selected Gemini model. Camera images are displayed locally in
 Groot and are not sent to the model. If Gemini, ROS or the camera is unavailable,
 the mission remains paused and the chat shows the error.
 
-Mission Assistant receives `/sura_bt_runner/mission_status`, a transient-local
+Mission Assistant receives `/<robot_namespace>/sura_bt_runner/mission_status`, a transient-local
 JSON snapshot with mission state and recent node transitions. It announces
 mission starts, periodic progress, pauses, resumes and outcomes in the chat.
 The blackboard uses one `mission_control` state: `idle`, `running`, `pause`,
