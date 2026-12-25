@@ -1,7 +1,7 @@
 #include "sura_bt/camera_nodes.hpp"
 #include "sura_bt/mission_failure_reasons.hpp"
 
-#include <cv_bridge/cv_bridge.h>
+#include <cv_bridge/cv_bridge.hpp>
 
 #include <chrono>
 #include <cstdint>

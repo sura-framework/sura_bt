@@ -520,9 +520,11 @@ static void parseRenderedRobotDescription(
         if (sensor->Attribute("name")) {sensors.insert(sensor->Attribute("name"));}
       }
     }
-    for (auto * joint = control->FirstChildElement("joint"); joint;
-      joint = joint->NextSiblingElement("joint"))
+    for (auto * joint = control->FirstChildElement(); joint;
+      joint = joint->NextSiblingElement())
     {
+      const std::string element(joint->Name());
+      if (element != "gpio" && element != "joint") {continue;}
       const char * raw_name = joint->Attribute("name");
       if (!raw_name) {continue;}
       bool commandable = false;
